@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Copertine per Kindle</title>
+<style>
+:root{--bg:#f6f3ec;--card:#fff;--fg:#221f1a;--mut:#6d665b;--line:#ddd6c8;--acc:#8a4b16;--onacc:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#171512;--card:#22201c;--fg:#eee9df;--mut:#a69e90;--line:#3a362f;--acc:#e3a05f;--onacc:#1a1108}}
+:root[data-theme=light]{--bg:#f6f3ec;--card:#fff;--fg:#221f1a;--mut:#6d665b;--line:#ddd6c8;--acc:#8a4b16;--onacc:#fff}
+:root[data-theme=dark]{--bg:#171512;--card:#22201c;--fg:#eee9df;--mut:#a69e90;--line:#3a362f;--acc:#e3a05f;--onacc:#1a1108}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
+main{max-width:460px;margin:auto;padding:24px 16px 48px}
+h1{font:600 26px/1.2 Georgia,serif;margin:0 0 4px}p{margin:8px 0;color:var(--mut)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-top:16px}
+.btn{display:block;box-sizing:border-box;width:100%;padding:12px;margin-top:10px;border-radius:9px;border:1px solid var(--acc);background:transparent;color:var(--acc);font:600 16px system-ui,sans-serif;text-align:center;cursor:pointer}
+.btn.main{background:var(--acc);color:var(--onacc)}
+.btn:disabled{opacity:.5}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+input:focus-visible+label,button:focus-visible{outline:3px solid var(--fg)}
+#cover{display:block;margin:12px auto;max-width:70%;max-height:380px;border:1px solid var(--line)}
+#title{color:var(--fg);font-weight:600}#msg{color:var(--fg)}[hidden]{display:none!important}
+li{margin:4px 0;color:var(--mut)}
+</style>
+</head>
+<body>
+<main>
+<h1>Copertine per Kindle</h1>
+<p>Carica un EPUB, controlla la copertina, cambiala se vuoi e salva il nuovo file. Il libro resta sul tuo dispositivo.</p>
+<input type="file" id="epub" accept=".epub,application/epub+zip"><label class="btn main" for="epub">1. Scegli il libro (EPUB)</label>
+<p id="msg" role="status"></p>
+<div class="card" id="panel" hidden>
+  <div id="title"></div>
+  <img id="cover" alt="Copertina del libro">
+  <p id="state"></p>
+  <input type="file" id="img" accept="image/*"><label class="btn" for="img">2. Cambia copertina (facoltativo)</label>
+  <button class="btn main" id="save">3. Salva il nuovo EPUB</button>
+</div>
+<div class="card">
+  <b>Poi invialo a Kindle</b>
+  <ol>
+    <li>Elimina dalla libreria Kindle la vecchia versione del libro.</li>
+    <li>Invia il nuovo file con <i>Condividi → Kindle</i>, con amazon.com/sendtokindle o alla tua email Kindle.</li>
+    <li>Attendi la sincronizzazione sull'app o sull'e-reader.</li>
+  </ol>
+</div>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const say=t=>$('msg').textContent=t;
+let book=null, url=null;
+const dl=window.claude?.use?window.claude.use('downloads'):Promise.resolve(undefined);
+
+const dirOf=p=>p.includes('/')?p.slice(0,p.lastIndexOf('/')+1):'';
+function resolve(base,href){
+  let h=href.split('#')[0];try{h=decodeURIComponent(h)}catch(e){}
+  const out=[];for(const s of (dirOf(base)+h).split('/')){if(s==='..')out.pop();else if(s&&s!=='.')out.push(s)}
+  return out.join('/');
+}
+function relative(from,to){
+  const a=dirOf(from).split('/').filter(Boolean),b=to.split('/');
+  while(a.length&&a[0]===b[0]){a.shift();b.shift()}
+  return '../'.repeat(a.length)+b.map(encodeURIComponent).join('/');
+}
+async function text(zip,path){
+  const u=await zip.file(path).async('uint8array');
+  const enc=u[0]===255&&u[1]===254?'utf-16le':u[0]===254&&u[1]===255?'utf-16be':'utf-8';
+  return new TextDecoder(enc).decode(u);
+}
+function xml(s){
+  const d=new DOMParser().parseFromString(s,'application/xml');
+  if(d.getElementsByTagName('parsererror').length)throw new Error('struttura interna del libro non valida');
+  return d;
+}
+const all=(d,n)=>[...d.getElementsByTagNameNS('*',n)];
+const isImg=i=>i&&/^image\//.test(i.getAttribute('media-type'));
+
+async function open(file){
+  const zip=await JSZip.loadAsync(file);
+  if(zip.file('META-INF/encryption.xml')){
+    const e=xml(await text(zip,'META-INF/encryption.xml'));
+    if(all(e,'EncryptionMethod').some(m=>!/obfuscation|embedding/i.test(m.getAttribute('Algorithm')||'')))
+      throw new Error('il libro è protetto da DRM e non può essere modificato');
+  }
+  const opfPath=all(xml(await text(zip,'META-INF/container.xml')),'rootfile')[0].getAttribute('full-path');
+  const opf=xml(await text(zip,opfPath));
+  const items=all(opf,'item');
+  const byId=id=>items.find(i=>i.getAttribute('id')===id);
+  const path=i=>resolve(opfPath,i.getAttribute('href'));
+  const byPath=p=>items.find(i=>path(i)===p);
+
+  // Pagina di copertina: indicata nel "guide", oppure prima pagina con sola immagine
+  const ref=all(opf,'reference').find(r=>r.getAttribute('type')==='cover');
+  const firstRef=all(opf,'itemref')[0];
+  const first=firstRef&&byId(firstRef.getAttribute('idref'));
+  let page=null,pageImg=null;
+  const guided=ref&&byPath(resolve(opfPath,ref.getAttribute('href')));
+  for(const c of [guided,first]){
+    if(!c||!/html/.test(c.getAttribute('media-type'))||!zip.file(path(c)))continue;
+    const d=new DOMParser().parseFromString(await text(zip,path(c)),'text/html');
+    const imgs=d.querySelectorAll('img,image');
+    const words=(d.body?.textContent||'').trim().length;
+    if(imgs.length===1&&words<80){
+      const src=imgs[0].getAttribute('src')||imgs[0].getAttribute('xlink:href')||imgs[0].getAttribute('href');
+      page=c;pageImg=src?byPath(resolve(path(c),src)):null;break;
+    }
+  }
+  const meta=all(opf,'meta').find(m=>m.getAttribute('name')==='cover');
+  const declared=items.find(i=>(i.getAttribute('properties')||'').split(/\s+/).includes('cover-image'))
+    ||(meta&&byId(meta.getAttribute('content')));
+  const cover=[declared,pageImg,isImg(guided)?guided:null,
+    items.find(i=>isImg(i)&&/cover|copertina/i.test(i.getAttribute('id')+' '+i.getAttribute('href')))]
+    .find(i=>isImg(i)&&zip.file(path(i)));
+  let image=null;
+  if(cover)image=new Blob([await zip.file(path(cover)).async('arraybuffer')],{type:cover.getAttribute('media-type')});
+  const title=all(opf,'title').find(t=>t.namespaceURI==='http://purl.org/dc/elements/1.1/')?.textContent||file.name;
+  return {zip,opf,opfPath,page,image,title,declared:!!declared,name:file.name};
+}
+
+function show(blob){
+  if(url)URL.revokeObjectURL(url);
+  url=blob?URL.createObjectURL(blob):null;
+  $('cover').hidden=!blob;if(blob)$('cover').src=url;
+}
+
+// JPEG RGB senza dati EXIF, lato lungo massimo 2560 px
+function toJpeg(blob){
+  return new Promise((ok,ko)=>{
+    const u=URL.createObjectURL(blob),im=new Image();
+    im.onload=()=>{
+      const w0=im.naturalWidth||1600,h0=im.naturalHeight||2560,k=Math.min(1,2560/Math.max(w0,h0));
+      const c=document.createElement('canvas');c.width=Math.round(w0*k);c.height=Math.round(h0*k);
+      const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(im,0,0,c.width,c.height);
+      URL.revokeObjectURL(u);
+      c.toBlob(b=>b?ok({blob:b,w:c.width,h:c.height}):ko(new Error('immagine non convertibile')),'image/jpeg',0.92);
+    };
+    im.onerror=()=>{URL.revokeObjectURL(u);ko(new Error('immagine non leggibile, prova con un JPG o PNG'))};
+    im.src=u;
+  });
+}
+
+async function build(){
+  const {zip,opfPath,image}=book;
+  const opf=book.opf.cloneNode(true);
+  const jpg=await toJpeg(image);
+  const items=all(opf,'item'),manifest=all(opf,'manifest')[0],ns=manifest.namespaceURI;
+  const ids=new Set([...opf.getElementsByTagName('*')].map(e=>e.getAttribute('id')));
+  const freeId=b=>{let i=b,n=1;while(ids.has(i))i=b+n++;ids.add(i);return i};
+  const freePath=(b,ext)=>{let p=dirOf(opfPath)+b+ext,n=1;while(zip.file(p))p=dirOf(opfPath)+b+(n++)+ext;return p};
+  const add=(parent,name,attrs,before)=>{
+    const e=opf.createElementNS(parent.namespaceURI||ns,(parent.prefix?parent.prefix+':':'')+name);
+    for(const k in attrs)e.setAttribute(k,attrs[k]);
+    parent.insertBefore(e,before||null);return e;
+  };
+  const out={};
+
+  const imgPath=freePath('kindle-cover','.jpg'),imgId=freeId('kindle-cover');
+  out[imgPath]=await jpg.blob.arrayBuffer();
+  items.forEach(i=>{
+    const p=(i.getAttribute('properties')||'').split(/\s+/).filter(v=>v&&v!=='cover-image');
+    p.length?i.setAttribute('properties',p.join(' ')):i.removeAttribute('properties');
+  });
+  const attrs={id:imgId,href:relative(opfPath,imgPath),'media-type':'image/jpeg'};
+  if(/^3/.test(opf.documentElement.getAttribute('version')))attrs.properties='cover-image';
+  add(manifest,'item',attrs);
+
+  all(opf,'meta').filter(m=>m.getAttribute('name')==='cover').forEach(m=>m.remove());
+  add(all(opf,'metadata')[0],'meta',{name:'cover',content:imgId});
+
+  let pagePath,pageItem=book.page&&all(opf,'item').find(i=>i.getAttribute('id')===book.page.getAttribute('id'));
+  if(pageItem){
+    pagePath=resolve(opfPath,pageItem.getAttribute('href'));
+    const p=(pageItem.getAttribute('properties')||'').split(/\s+/).filter(v=>v&&v!=='svg');
+    p.length?pageItem.setAttribute('properties',p.join(' ')):pageItem.removeAttribute('properties');
+  }else{
+    pagePath=freePath('kindle-cover-page','.xhtml');
+    const id=freeId('kindle-cover-page'),spine=all(opf,'spine')[0];
+    pageItem=add(manifest,'item',{id,href:relative(opfPath,pagePath),'media-type':'application/xhtml+xml'});
+    add(spine,'itemref',{idref:id},all(spine,'itemref')[0]);
+  }
+  out[pagePath]=`<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Copertina</title>
+<style>body{margin:0;padding:0;text-align:center}img{max-width:100%;max-height:100%}</style></head>
+<body><div><img src="${relative(pagePath,imgPath)}" alt="Copertina"/></div></body></html>`;
+
+  let guide=all(opf,'guide')[0];
+  if(!guide)guide=add(opf.documentElement,'guide',{});
+  all(guide,'reference').filter(r=>r.getAttribute('type')==='cover').forEach(r=>r.remove());
+  add(guide,'reference',{type:'cover',title:'Copertina',href:relative(opfPath,pagePath)});
+
+  out[opfPath]='<?xml version="1.0" encoding="utf-8"?>\n'+new XMLSerializer().serializeToString(opf).replace(/^<\?xml[^>]*\?>\s*/,'');
+
+  // Nuovo archivio: "mimetype" per primo e non compresso
+  const z=new JSZip();
+  z.file('mimetype','application/epub+zip',{compression:'STORE'});
+  for(const f of Object.values(zip.files)){
+    if(f.dir||f.name==='mimetype')continue;
+    let data=out[f.name];
+    if(data===undefined){
+      data=await f.async('uint8array');
+      // Send to Kindle sbaglia gli accenti se manca la dichiarazione di codifica
+      if(/\.x?html?$/i.test(f.name)){
+        try{const s=new TextDecoder('utf-8',{fatal:true}).decode(data);
+          if(!s.startsWith('<?xml'))data='<?xml version="1.0" encoding="utf-8"?>\n'+s}catch(e){}
+      }
+    }
+    z.file(f.name,data,{createFolders:false});
+    delete out[f.name];
+  }
+  for(const p in out)z.file(p,out[p],{createFolders:false});
+  return z.generateAsync({type:'blob',compression:'DEFLATE',mimeType:'application/epub+zip'});
+}
+
+$('epub').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  e.target.value='';book=null;$('panel').hidden=true;say('Leggo il libro…');
+  try{
+    book=await open(f);
+    $('title').textContent=book.title;show(book.image);
+    $('state').textContent=!book.image?'Non ho trovato una copertina: scegline una.':
+      book.declared?'Questa è la copertina dichiarata nel libro.':'Ho trovato un\'immagine che non è dichiarata bene come copertina: salvando la sistemo.';
+    $('save').disabled=!book.image;$('panel').hidden=false;say('');
+  }catch(err){say('Non riesco ad aprire il file: '+err.message)}
+};
+$('img').onchange=async e=>{
+  const f=e.target.files[0];if(!f||!book)return;
+  e.target.value='';
+  try{const j=await toJpeg(f);book.image=j.blob;show(j.blob);$('save').disabled=false;
+    $('state').textContent=`Nuova copertina (${j.w}×${j.h}).`+(Math.max(j.w,j.h)<1000?' È piccola: potrebbe risultare sfocata.':'');say('');
+  }catch(err){say(err.message)}
+};
+$('save').onclick=async()=>{
+  $('save').disabled=true;say('Preparo il file…');
+  try{
+    const data=await build(),filename=book.name.replace(/\.epub$/i,'')+' - Kindle.epub';
+    const d=await dl;
+    if(d){await d.save({filename,data});say('Salvato: '+filename)}
+    else if(d===undefined){
+      const a=document.createElement('a');a.href=URL.createObjectURL(data);a.download=filename;a.click();say('Salvato: '+filename);
+    }else say('Il salvataggio non è disponibile in questa vista. Apri la pagina nel browser.');
+  }catch(err){
+    say(err.code==='declined'?'Salvataggio annullato.':
+      err.code==='host_unavailable'?'Questa app non può salvare file: apri la pagina nel browser o dal computer.':
+      'Errore: '+err.message);
+  }
+  $('save').disabled=false;
+};
+</script>
+</body>
+</html>
