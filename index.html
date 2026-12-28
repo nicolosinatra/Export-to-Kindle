@@ -22,22 +22,23 @@ h1{font:600 26px/1.2 Georgia,serif;margin:0 0 4px}p{margin:8px 0;color:var(--mut
 input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
 input:focus-visible+label,button:focus-visible{outline:3px solid var(--fg)}
 #cover{display:block;margin:12px auto;max-width:70%;max-height:380px;border:1px solid var(--line)}
-#title{color:var(--fg);font-weight:600}#msg{color:var(--fg)}[hidden]{display:none!important}
+#pdfopt{display:block;margin:8px 0}#title{color:var(--fg);font-weight:600}#msg{color:var(--fg)}[hidden]{display:none!important}
 li{margin:4px 0;color:var(--mut)}
 </style>
 </head>
 <body>
 <main>
 <h1>Copertine per Kindle</h1>
-<p>Carica un EPUB, controlla la copertina, cambiala se vuoi e salva il nuovo file. Il libro resta sul tuo dispositivo.</p>
-<input type="file" id="epub" accept=".epub,application/epub+zip"><label class="btn main" for="epub">1. Scegli il libro (EPUB)</label>
+<p>Carica un EPUB o un PDF, controlla la copertina, cambiala se vuoi e salva il nuovo file. Il libro resta sul tuo dispositivo.</p>
+<input type="file" id="epub" accept=".epub,.pdf,application/epub+zip,application/pdf"><label class="btn main" for="epub">1. Scegli il libro (EPUB o PDF)</label>
 <p id="msg" role="status"></p>
 <div class="card" id="panel" hidden>
   <div id="title"></div>
   <img id="cover" alt="Copertina del libro">
   <p id="state"></p>
-  <input type="file" id="img" accept="image/*"><label class="btn" for="img">2. Cambia copertina (facoltativo)</label>
-  <button class="btn main" id="save">3. Salva il nuovo EPUB</button>
+  <label id="pdfopt" hidden><input type="checkbox" id="replace"> Sostituisci la prima pagina (attivalo se è già una copertina)</label>
+  <input type="file" id="img" accept="image/*"><label class="btn" for="img">2. Cambia copertina</label>
+  <button class="btn main" id="save">3. Salva il nuovo file</button>
 </div>
 <div class="card">
   <b>Poi invialo a Kindle</b>
@@ -49,6 +50,8 @@ li{margin:4px 0;color:var(--mut)}
 </div>
 </main>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 const say=t=>$('msg').textContent=t;
@@ -119,6 +122,37 @@ async function open(file){
   if(cover)image=new Blob([await zip.file(path(cover)).async('arraybuffer')],{type:cover.getAttribute('media-type')});
   const title=all(opf,'title').find(t=>t.namespaceURI==='http://purl.org/dc/elements/1.1/')?.textContent||file.name;
   return {zip,opf,opfPath,page,image,title,declared:!!declared,name:file.name};
+}
+
+async function openPdf(file){
+  const bytes=new Uint8Array(await file.arrayBuffer());
+  let doc;
+  try{doc=await PDFLib.PDFDocument.load(bytes,{updateMetadata:false})}
+  catch(e){throw new Error(/encrypt/i.test(e.message)?'il PDF è protetto e non può essere modificato':'PDF non valido o danneggiato')}
+  // Anteprima della prima pagina
+  let image=null;
+  try{
+    pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    const task=pdfjsLib.getDocument({data:bytes.slice()}),page=await (await task.promise).getPage(1);
+    const viewport=page.getViewport({scale:600/page.getViewport({scale:1}).width});
+    const c=document.createElement('canvas');c.width=viewport.width;c.height=viewport.height;
+    await page.render({canvasContext:c.getContext('2d'),viewport}).promise;
+    image=await new Promise(r=>c.toBlob(r,'image/jpeg',0.85));
+    task.destroy();
+  }catch(e){}
+  return {pdf:bytes,image,title:doc.getTitle()||file.name,name:file.name};
+}
+
+async function buildPdf(){
+  const doc=await PDFLib.PDFDocument.load(book.pdf,{updateMetadata:false});
+  const jpg=await doc.embedJpg(await (await toJpeg(book.image)).blob.arrayBuffer());
+  const first=doc.getPage(0),box=first.getCropBox();
+  const turned=first.getRotation().angle%180!==0;
+  const W=turned?box.height:box.width,H=turned?box.width:box.height;
+  const page=doc.insertPage(0,[W,H]),k=Math.min(W/jpg.width,H/jpg.height);
+  page.drawImage(jpg,{x:(W-jpg.width*k)/2,y:(H-jpg.height*k)/2,width:jpg.width*k,height:jpg.height*k});
+  if($('replace').checked)doc.removePage(1);
+  return new Blob([await doc.save()],{type:'application/pdf'});
 }
 
 function show(blob){
@@ -220,11 +254,13 @@ $('epub').onchange=async e=>{
   const f=e.target.files[0];if(!f)return;
   e.target.value='';book=null;$('panel').hidden=true;say('Leggo il libro…');
   try{
-    book=await open(f);
+    const isPdf=/\.pdf$/i.test(f.name)||f.type==='application/pdf';
+    book=await (isPdf?openPdf(f):open(f));
+    $('pdfopt').hidden=!isPdf;$('replace').checked=false;
     $('title').textContent=book.title;show(book.image);
-    $('state').textContent=!book.image?'Non ho trovato una copertina: scegline una.':
+    $('state').textContent=isPdf?'Questa è la prima pagina del PDF. Scegli l\'immagine da usare come copertina.':!book.image?'Non ho trovato una copertina: scegline una.':
       book.declared?'Questa è la copertina dichiarata nel libro.':'Ho trovato un\'immagine che non è dichiarata bene come copertina: salvando la sistemo.';
-    $('save').disabled=!book.image;$('panel').hidden=false;say('');
+    $('save').disabled=isPdf||!book.image;$('panel').hidden=false;say('');
   }catch(err){say('Non riesco ad aprire il file: '+err.message)}
 };
 $('img').onchange=async e=>{
@@ -237,7 +273,8 @@ $('img').onchange=async e=>{
 $('save').onclick=async()=>{
   $('save').disabled=true;say('Preparo il file…');
   try{
-    const data=await build(),filename=book.name.replace(/\.epub$/i,'')+' - Kindle.epub';
+    const ext=book.pdf?'.pdf':'.epub';
+    const data=await (book.pdf?buildPdf():build()),filename=book.name.replace(/\.(epub|pdf)$/i,'')+' - Kindle'+ext;
     const d=await dl;
     if(d){await d.save({filename,data});say('Salvato: '+filename)}
     else if(d===undefined){
