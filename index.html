@@ -40,8 +40,10 @@ li{margin:4px 0;color:var(--mut)}
   <input type="file" id="img" accept="image/*"><label class="btn" for="img">2. Cambia copertina</label>
   <button class="btn" id="keep" hidden>Tieni la copertina originale</button>
   <button class="btn main" id="save">3. Salva il nuovo file</button>
-  <div id="convopt" hidden><button class="btn" id="convert">Converti in EPUB</button>
-  <p>Il testo si adatta allo schermo. Funziona meglio con libri e articoli di solo testo: tabelle, note e immagini dentro le pagine possono andare perse.</p></div>
+  <div id="convopt" hidden><button class="btn" id="convert">Converti in EPUB (testo adattabile)</button>
+  <p>Il testo si adatta allo schermo. Funziona meglio con libri e articoli di solo testo: tabelle, note e immagini dentro le pagine possono andare perse.</p>
+  <button class="btn" id="same">EPUB con pagine identiche</button>
+  <p>Ogni pagina diventa un'immagine: l'impaginazione resta uguale, ma non puoi ingrandire il testo, cercare o evidenziare.</p></div>
 </div>
 <div class="card">
   <b>Poi invialo a Kindle</b>
@@ -270,13 +272,29 @@ function toBlocks(pages){
   return blocks;
 }
 
-async function pdfToEpub(){
+// Ogni pagina diventa un'immagine
+async function pageImages(pdf,skipFirst){
+  const pages=[];
+  for(let n=skipFirst?2:1;n<=pdf.numPages;n++){
+    say(`Disegno la pagina ${n} di ${pdf.numPages}…`);
+    const page=await pdf.getPage(n),v=page.getViewport({scale:1400/page.getViewport({scale:1}).width});
+    const c=document.createElement('canvas');c.width=v.width;c.height=v.height;
+    await page.render({canvasContext:c.getContext('2d'),viewport:v}).promise;
+    const blob=await new Promise(r=>c.toBlob(r,'image/jpeg',0.82));
+    c.width=c.height=0;page.cleanup();
+    if(!blob)throw new Error('memoria insufficiente per la pagina '+n+', prova dal computer');
+    pages.push({n,image:await blob.arrayBuffer(),cols:[]});
+  }
+  return pages;
+}
+
+async function pdfToEpub(fixed){
   pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
   const task=pdfjsLib.getDocument({data:book.pdf.slice()}),pdf=await task.promise;
   try{
     const info=(await pdf.getMetadata().catch(()=>({}))).info||{};
     const title=(info.Title||'').trim()||book.name.replace(/\.pdf$/i,''),author=(info.Author||'').trim();
-    let pages=await readPages(pdf,$('replace').checked);
+    let pages=await (fixed?pageImages:readPages)(pdf,$('replace').checked);
     // Senza una nuova copertina la prima pagina fa da copertina: non va ripetuta
     if(!book.custom&&pages[0]?.n===1&&pages[0].image)pages=pages.slice(1);
     const blocks=toBlocks(pages);
@@ -288,7 +306,7 @@ async function pdfToEpub(){
 
     const chapters=[];let cur=null,size=0;
     for(const b of blocks){
-      if(!cur||b.level===1&&cur.blocks.some(x=>!x.level)||size>60000){cur={blocks:[],title:''};chapters.push(cur);size=0}
+      if(!cur||fixed||b.level===1&&cur.blocks.some(x=>!x.level)||size>60000){cur={blocks:[],title:''};chapters.push(cur);size=0}
       cur.blocks.push(b);size+=b.text?.length||200;
       if(b.level&&!cur.title)cur.title=b.text;
     }
@@ -296,7 +314,7 @@ async function pdfToEpub(){
     const doc=(t,body)=>`<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${lang}" lang="${lang}"><head><title>${esc(t)}</title><link rel="stylesheet" type="text/css" href="style.css"/></head><body>${body}</body></html>`;
     z.file('mimetype','application/epub+zip',{compression:'STORE'});
     z.file('META-INF/container.xml','<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>');
-    z.file('OEBPS/style.css','p{margin:0;text-indent:1.2em;text-align:justify}h1,h2{text-align:left;line-height:1.25;margin:1.4em 0 .8em}h1+p,h2+p{text-indent:0}.img{text-align:center;text-indent:0;margin:0}img{max-width:100%;max-height:100%}');
+    z.file('OEBPS/style.css','p{margin:0;text-indent:1.2em;text-align:justify}h1,h2{text-align:left;line-height:1.25;margin:1.4em 0 .8em}h1+p,h2+p{text-indent:0}.img{text-align:center;text-indent:0;margin:0;page-break-inside:avoid}img{max-width:100%;max-height:100%}');
     let cover=book.image;
     if(!book.custom){
       const p=await pdf.getPage(1),v=p.getViewport({scale:1600/p.getViewport({scale:1}).width}),c=document.createElement('canvas');
@@ -442,13 +460,14 @@ $('img').onchange=async e=>{
     $('state').textContent=`Nuova copertina (${j.w}×${j.h}).`+(Math.max(j.w,j.h)<1000?' È piccola: potrebbe risultare sfocata.':'');say('');
   }catch(err){say(err.message)}
 };
-const run=(button,convert)=>async()=>{
+const run=(button,convert,fixed)=>async()=>{
   const was=button.disabled;button.disabled=true;say('Preparo il file…');
   try{
     const ext=book.pdf&&!convert?'.pdf':'.epub';
-    const data=await (convert?pdfToEpub():book.pdf?buildPdf():build()),filename=book.name.replace(/\.(epub|pdf)$/i,'')+' - Kindle'+ext;
+    const data=await (convert?pdfToEpub(fixed):book.pdf?buildPdf():build()),filename=book.name.replace(/\.(epub|pdf)$/i,'')+' - Kindle'+ext;
+    const big=data.size>200e6?' (supera i 200 MB: Send to Kindle non lo accetta)':'';
     const d=await dl;
-    if(d){await d.save({filename,data});say('Salvato: '+filename)}
+    if(d){await d.save({filename,data});say('Salvato: '+filename+big)}
     else if(d===undefined){
       const a=document.createElement('a');a.href=URL.createObjectURL(data);a.download=filename;a.click();say('Salvato: '+filename);
     }else say('Il salvataggio non è disponibile in questa vista. Apri la pagina nel browser.');
@@ -466,6 +485,7 @@ $('keep').onclick=()=>{
 };
 $('save').onclick=run($('save'),false);
 $('convert').onclick=run($('convert'),true);
+$('same').onclick=run($('same'),true,true);
 </script>
 </body>
 </html>
