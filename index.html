@@ -38,6 +38,7 @@ li{margin:4px 0;color:var(--mut)}
   <p id="state"></p>
   <label id="pdfopt" hidden><input type="checkbox" id="replace"> Sostituisci la prima pagina (attivalo se è già una copertina)</label>
   <input type="file" id="img" accept="image/*"><label class="btn" for="img">2. Cambia copertina</label>
+  <button class="btn" id="keep" hidden>Tieni la copertina originale</button>
   <button class="btn main" id="save">3. Salva il nuovo file</button>
   <div id="convopt" hidden><button class="btn" id="convert">Converti in EPUB</button>
   <p>Il testo si adatta allo schermo. Funziona meglio con libri e articoli di solo testo: tabelle, note e immagini dentro le pagine possono andare perse.</p></div>
@@ -146,6 +147,8 @@ async function openPdf(file){
 }
 
 async function buildPdf(){
+  // Copertina invariata: il file resta identico
+  if(!book.custom)return new Blob([book.pdf],{type:'application/pdf'});
   const doc=await PDFLib.PDFDocument.load(book.pdf,{updateMetadata:false});
   const jpg=await doc.embedJpg(await (await toJpeg(book.image)).blob.arrayBuffer());
   const first=doc.getPage(0),box=first.getCropBox();
@@ -425,15 +428,17 @@ $('epub').onchange=async e=>{
     book=await (isPdf?openPdf(f):open(f));
     $('pdfopt').hidden=!isPdf;$('convopt').hidden=!isPdf;$('replace').checked=false;
     $('title').textContent=book.title;show(book.image);
-    $('state').textContent=isPdf?'Questa è la prima pagina del PDF. Scegli l\'immagine da usare come copertina.':!book.image?'Non ho trovato una copertina: scegline una.':
+    $('state').textContent=isPdf?'La copertina attuale è la prima pagina del PDF. Puoi salvare il file tenendo questa, oppure cambiarla.':!book.image?'Non ho trovato una copertina: scegline una.':
       book.declared?'Questa è la copertina dichiarata nel libro.':'Ho trovato un\'immagine che non è dichiarata bene come copertina: salvando la sistemo.';
-    $('save').disabled=isPdf||!book.image;$('panel').hidden=false;say('');
+    $('save').disabled=!isPdf&&!book.image;
+    book.original={image:book.image,state:$('state').textContent,canSave:!$('save').disabled};
+    $('keep').hidden=true;$('replace').disabled=false;$('replace').checked=false;$('panel').hidden=false;say('');
   }catch(err){say('Non riesco ad aprire il file: '+err.message)}
 };
 $('img').onchange=async e=>{
   const f=e.target.files[0];if(!f||!book)return;
   e.target.value='';
-  try{const j=await toJpeg(f);book.image=j.blob;book.custom=true;show(j.blob);$('save').disabled=false;
+  try{const j=await toJpeg(f);book.image=j.blob;book.custom=true;$('keep').hidden=false;$('replace').disabled=false;show(j.blob);$('save').disabled=false;
     $('state').textContent=`Nuova copertina (${j.w}×${j.h}).`+(Math.max(j.w,j.h)<1000?' È piccola: potrebbe risultare sfocata.':'');say('');
   }catch(err){say(err.message)}
 };
@@ -453,6 +458,11 @@ const run=(button,convert)=>async()=>{
       'Errore: '+err.message);
   }
   button.disabled=was;
+};
+$('keep').onclick=()=>{
+  book.image=book.original.image;book.custom=false;show(book.image);
+  $('state').textContent=book.original.state;$('save').disabled=!book.original.canSave;
+  $('keep').hidden=true;$('replace').checked=false;say('');
 };
 $('save').onclick=run($('save'),false);
 $('convert').onclick=run($('convert'),true);
