@@ -9,6 +9,8 @@ Il libro viene elaborato nel browser e non viene caricato su alcun server.
 2. Controlla la copertina e, se vuoi, cambiala.
 3. Salva il nuovo file e invialo con Send to Kindle.
 
+Per i PDF puoi anche usare **Converti in EPUB**, che adatta il testo allo schermo (tabelle e immagini interne possono andare perse).
+
 I libri protetti da DRM non sono supportati.
 
 ## Pubblicare con GitHub Pages

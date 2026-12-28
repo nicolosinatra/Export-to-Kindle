@@ -39,6 +39,8 @@ li{margin:4px 0;color:var(--mut)}
   <label id="pdfopt" hidden><input type="checkbox" id="replace"> Sostituisci la prima pagina (attivalo se è già una copertina)</label>
   <input type="file" id="img" accept="image/*"><label class="btn" for="img">2. Cambia copertina</label>
   <button class="btn main" id="save">3. Salva il nuovo file</button>
+  <div id="convopt" hidden><button class="btn" id="convert">Converti in EPUB</button>
+  <p>Il testo si adatta allo schermo. Funziona meglio con libri e articoli di solo testo: tabelle, note e immagini dentro le pagine possono andare perse.</p></div>
 </div>
 <div class="card">
   <b>Poi invialo a Kindle</b>
@@ -155,6 +157,171 @@ async function buildPdf(){
   return new Blob([await doc.save()],{type:'application/pdf'});
 }
 
+const PUNCT_END=/[.!?:»”"…]$/;
+const esc=s=>s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+
+function toLines(items){
+  const rows=[];
+  items.sort((a,b)=>a.y-b.y||a.x-b.x);
+  for(const it of items){
+    const r=rows[rows.length-1];
+    if(r&&Math.abs(it.y-r.y)<Math.max(r.size,it.size)*0.5){r.items.push(it);r.size=Math.max(r.size,it.size)}
+    else rows.push({y:it.y,size:it.size,items:[it]});
+  }
+  return rows.map(r=>{
+    r.items.sort((a,b)=>a.x-b.x);
+    let t='',end=null,size=0,chars=0;
+    for(const i of r.items){
+      if(end!==null&&i.x-end>i.size*0.15&&!t.endsWith(' ')&&!i.s.startsWith(' '))t+=' ';
+      t+=i.s;end=i.x+i.w;
+      if(i.s.trim().length>chars){chars=i.s.trim().length;size=i.size}
+    }
+    return {text:t.replace(/\s+/g,' ').trim(),x:r.items[0].x,right:end,y:r.y,size:size||r.size};
+  }).filter(l=>l.text);
+}
+
+// Riconosce le pagine a due colonne e le mette nell'ordine di lettura
+function orderLines(items,width){
+  const mid=width/2,cross=i=>i.x<mid-4&&i.x+i.w>mid+4;
+  const left=items.filter(i=>i.x+i.w<=mid+4),right=items.filter(i=>i.x>=mid-4),full=items.filter(cross);
+  const two=items.length>20&&full.length<items.length*0.12&&left.length>items.length*0.25&&right.length>items.length*0.25
+    &&[left,right].every(c=>c.reduce((n,i)=>n+i.s.length,0)/toLines([...c]).length>20);
+  if(!two)return [toLines(items)];
+  const out=[];let from=-Infinity;
+  for(const sep of [...toLines([...full]),{y:Infinity}]){
+    for(const col of [left,right]){const c=col.filter(i=>i.y>from&&i.y<=sep.y);if(c.length)out.push(toLines(c))}
+    if(sep.text)out.push([sep]);
+    from=sep.y;
+  }
+  return out;
+}
+
+// Testata e piè di pagina vanno separati prima di cercare le colonne
+function pageColumns(items,width,height){
+  const top=items.filter(i=>i.y<height*0.09),bottom=items.filter(i=>i.y>height*0.91);
+  const mid=items.filter(i=>i.y>=height*0.09&&i.y<=height*0.91);
+  return [toLines(top),...orderLines(mid,width),toLines(bottom)];
+}
+
+async function readPages(pdf,skipFirst){
+  const pages=[];
+  for(let n=skipFirst?2:1;n<=pdf.numPages;n++){
+    say(`Leggo la pagina ${n} di ${pdf.numPages}…`);
+    const page=await pdf.getPage(n),vp=page.getViewport({scale:1});
+    const items=(await page.getTextContent()).items.filter(i=>i.str&&i.str.trim()).map(i=>{
+      const m=pdfjsLib.Util.transform(vp.transform,i.transform);
+      return {s:i.str,x:m[4],y:m[5],w:i.width,size:Math.hypot(m[2],m[3])};
+    });
+    const chars=items.reduce((a,i)=>a+i.s.trim().length,0);
+    let image=null;
+    if(chars<25){ // scansione o figura a tutta pagina: resta un'immagine
+      const v=page.getViewport({scale:1200/vp.width}),c=document.createElement('canvas');
+      c.width=v.width;c.height=v.height;
+      await page.render({canvasContext:c.getContext('2d'),viewport:v}).promise;
+      image=await (await new Promise(r=>c.toBlob(r,'image/jpeg',0.82))).arrayBuffer();
+      c.width=c.height=0;
+    }
+    pages.push({n,height:vp.height,image,cols:image?[]:pageColumns(items,vp.width,vp.height)});
+  }
+  return pages;
+}
+
+function toBlocks(pages){
+  // Intestazioni, piè di pagina e numeri di pagina
+  const margin=(l,p)=>l.y<p.height*0.09||l.y>p.height*0.91;
+  const key=l=>l.text.toLowerCase().replace(/\d+/g,'#');
+  const seen={};
+  pages.forEach(p=>new Set(p.cols.flat().filter(l=>margin(l,p)).map(key)).forEach(k=>seen[k]=(seen[k]||0)+1));
+  const limit=Math.max(3,pages.length*0.3);
+  const drop=(l,p)=>margin(l,p)&&(seen[key(l)]>=limit||/^[-–— ]*(\d{1,4}|[ivxlc]{1,6})[-–— ]*$/i.test(l.text));
+  const sizes={};
+  pages.forEach(p=>p.cols.flat().forEach(l=>{const s=Math.round(l.size*2)/2;sizes[s]=(sizes[s]||0)+l.text.length}));
+  const body=+(Object.entries(sizes).sort((a,b)=>b[1]-a[1])[0]||[11])[0];
+
+  const blocks=[];let par=null,prevShort=false;
+  for(const p of pages){
+    if(p.image){blocks.push({type:'img',data:p.image,n:p.n});par=null;continue}
+    for(const col of p.cols){
+      const lines=col.filter(l=>!drop(l,p));
+      if(!lines.length)continue;
+      const lefts=lines.map(l=>Math.round(l.x)).sort((a,b)=>a-b),left=lefts[Math.floor(lefts.length*0.2)];
+      const right=Math.max(...lines.map(l=>l.right));
+      const gaps=lines.slice(1).map((l,i)=>l.y-lines[i].y).filter(g=>g>0).sort((a,b)=>a-b);
+      const lead=gaps[Math.floor(gaps.length*0.4)]||body*1.3;
+      let prev=null;
+      for(const l of lines){
+        const level=l.text.length<140&&l.size>=body*1.5?1:l.text.length<140&&l.size>=body*1.18?2:0;
+        let brk=!par||level!==par.level;
+        if(!brk&&!level){
+          if(prev)brk=l.y-prev.y>lead*1.4||l.x-left>body*0.9&&l.x-prev.x>body*0.9||prevShort&&PUNCT_END.test(par.text);
+          else brk=PUNCT_END.test(par.text)||!/^[\p{Ll},;(]/u.test(l.text)&&!/[-\u00ad\u2010]$/.test(par.text);
+        }else if(!brk&&level&&prev)brk=l.y-prev.y>l.size*2;
+        if(brk){par={type:'text',level,text:l.text};blocks.push(par)}
+        else if(/\p{L}[-\u00ad\u2010]$/u.test(par.text)&&/^\p{Ll}/u.test(l.text))par.text=par.text.slice(0,-1)+l.text;
+        else par.text+=' '+l.text;
+        par.text=par.text.replace(/(\p{L})[\u00ad\u2010] (?=\p{Ll})/gu,'$1');
+        prevShort=l.right<left+(right-left)*0.8;prev=l;
+      }
+    }
+  }
+  return blocks;
+}
+
+async function pdfToEpub(){
+  pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  const task=pdfjsLib.getDocument({data:book.pdf.slice()}),pdf=await task.promise;
+  try{
+    const info=(await pdf.getMetadata().catch(()=>({}))).info||{};
+    const title=(info.Title||'').trim()||book.name.replace(/\.pdf$/i,''),author=(info.Author||'').trim();
+    let pages=await readPages(pdf,$('replace').checked);
+    // Senza una nuova copertina la prima pagina fa da copertina: non va ripetuta
+    if(!book.custom&&pages[0]?.n===1&&pages[0].image)pages=pages.slice(1);
+    const blocks=toBlocks(pages);
+    if(!blocks.length&&!book.image)throw new Error('il PDF non contiene nulla da convertire');
+    say('Creo l\'EPUB…');
+    const all=blocks.map(b=>b.text||'').join(' ').toLowerCase();
+    const count=r=>(all.match(r)||[]).length;
+    const lang=count(/ (il|che|della|sono|gli) /g)>=count(/ (the|and|of|with|is) /g)?'it':'en';
+
+    const chapters=[];let cur=null,size=0;
+    for(const b of blocks){
+      if(!cur||b.level===1&&cur.blocks.some(x=>!x.level)||size>60000){cur={blocks:[],title:''};chapters.push(cur);size=0}
+      cur.blocks.push(b);size+=b.text?.length||200;
+      if(b.level&&!cur.title)cur.title=b.text;
+    }
+    const z=new JSZip(),noDirs={createFolders:false},manifest=[],spine=[],toc=[];
+    const doc=(t,body)=>`<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${lang}" lang="${lang}"><head><title>${esc(t)}</title><link rel="stylesheet" type="text/css" href="style.css"/></head><body>${body}</body></html>`;
+    z.file('mimetype','application/epub+zip',{compression:'STORE'});
+    z.file('META-INF/container.xml','<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>');
+    z.file('OEBPS/style.css','p{margin:0;text-indent:1.2em;text-align:justify}h1,h2{text-align:left;line-height:1.25;margin:1.4em 0 .8em}h1+p,h2+p{text-indent:0}.img{text-align:center;text-indent:0;margin:0}img{max-width:100%;max-height:100%}');
+    let cover=book.image;
+    if(!book.custom){
+      const p=await pdf.getPage(1),v=p.getViewport({scale:1600/p.getViewport({scale:1}).width}),c=document.createElement('canvas');
+      c.width=v.width;c.height=v.height;await p.render({canvasContext:c.getContext('2d'),viewport:v}).promise;
+      cover=await new Promise(r=>c.toBlob(r,'image/jpeg',0.9));
+    }
+    z.file('OEBPS/cover.jpg',await (await toJpeg(cover)).blob.arrayBuffer());
+    manifest.push('<item id="cover-img" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>','<item id="css" href="style.css" media-type="text/css"/>','<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>');
+    const add=(id,html)=>{z.file(`OEBPS/${id}.xhtml`,html);manifest.push(`<item id="${id}" href="${id}.xhtml" media-type="application/xhtml+xml"/>`);spine.push(`<itemref idref="${id}"/>`)};
+    add('cover',doc('Copertina','<p class="img"><img src="cover.jpg" alt="Copertina"/></p>'));
+    let images=0,anchors=0;
+    chapters.forEach((ch,i)=>{
+      const id='ch'+(i+1);
+      const html=ch.blocks.map(b=>{
+        if(b.type==='img'){const name=`page${++images}.jpg`;z.file('OEBPS/'+name,b.data);manifest.push(`<item id="p${images}" href="${name}" media-type="image/jpeg"/>`);return `<p class="img"><img src="${name}" alt="Pagina ${b.n}"/></p>`}
+        if(!b.level)return `<p>${esc(b.text)}</p>`;
+        const a='h'+(++anchors);toc.push(`<li><a href="${id}.xhtml#${a}">${esc(b.text)}</a></li>`);
+        return `<h${b.level} id="${a}">${esc(b.text)}</h${b.level}>`;
+      }).join('\n');
+      add(id,doc(ch.title||title,html));
+    });
+    z.file('OEBPS/nav.xhtml',doc('Indice',`<nav epub:type="toc"><h1>Indice</h1><ol>${toc.join('')||`<li><a href="${chapters.length?'ch1':'cover'}.xhtml">${esc(title)}</a></li>`}</ol></nav>`));
+    z.file('OEBPS/content.opf',`<?xml version="1.0" encoding="utf-8"?>\n<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:${crypto.randomUUID?crypto.randomUUID():Date.now()}</dc:identifier><dc:title>${esc(title)}</dc:title>${author?`<dc:creator>${esc(author)}</dc:creator>`:''}<dc:language>${lang}</dc:language><meta property="dcterms:modified">${new Date().toISOString().slice(0,19)}Z</meta><meta name="cover" content="cover-img"/></metadata><manifest>${manifest.join('')}</manifest><spine>${spine.join('')}</spine><guide><reference type="cover" title="Copertina" href="cover.xhtml"/></guide></package>`);
+    Object.values(z.files).filter(f=>f.dir).forEach(f=>delete z.files[f.name]);
+    return z.generateAsync({type:'blob',compression:'DEFLATE',mimeType:'application/epub+zip'});
+  }finally{task.destroy()}
+}
+
 function show(blob){
   if(url)URL.revokeObjectURL(url);
   url=blob?URL.createObjectURL(blob):null;
@@ -256,7 +423,7 @@ $('epub').onchange=async e=>{
   try{
     const isPdf=/\.pdf$/i.test(f.name)||f.type==='application/pdf';
     book=await (isPdf?openPdf(f):open(f));
-    $('pdfopt').hidden=!isPdf;$('replace').checked=false;
+    $('pdfopt').hidden=!isPdf;$('convopt').hidden=!isPdf;$('replace').checked=false;
     $('title').textContent=book.title;show(book.image);
     $('state').textContent=isPdf?'Questa è la prima pagina del PDF. Scegli l\'immagine da usare come copertina.':!book.image?'Non ho trovato una copertina: scegline una.':
       book.declared?'Questa è la copertina dichiarata nel libro.':'Ho trovato un\'immagine che non è dichiarata bene come copertina: salvando la sistemo.';
@@ -266,15 +433,15 @@ $('epub').onchange=async e=>{
 $('img').onchange=async e=>{
   const f=e.target.files[0];if(!f||!book)return;
   e.target.value='';
-  try{const j=await toJpeg(f);book.image=j.blob;show(j.blob);$('save').disabled=false;
+  try{const j=await toJpeg(f);book.image=j.blob;book.custom=true;show(j.blob);$('save').disabled=false;
     $('state').textContent=`Nuova copertina (${j.w}×${j.h}).`+(Math.max(j.w,j.h)<1000?' È piccola: potrebbe risultare sfocata.':'');say('');
   }catch(err){say(err.message)}
 };
-$('save').onclick=async()=>{
-  $('save').disabled=true;say('Preparo il file…');
+const run=(button,convert)=>async()=>{
+  const was=button.disabled;button.disabled=true;say('Preparo il file…');
   try{
-    const ext=book.pdf?'.pdf':'.epub';
-    const data=await (book.pdf?buildPdf():build()),filename=book.name.replace(/\.(epub|pdf)$/i,'')+' - Kindle'+ext;
+    const ext=book.pdf&&!convert?'.pdf':'.epub';
+    const data=await (convert?pdfToEpub():book.pdf?buildPdf():build()),filename=book.name.replace(/\.(epub|pdf)$/i,'')+' - Kindle'+ext;
     const d=await dl;
     if(d){await d.save({filename,data});say('Salvato: '+filename)}
     else if(d===undefined){
@@ -285,8 +452,10 @@ $('save').onclick=async()=>{
       err.code==='host_unavailable'?'Questa app non può salvare file: apri la pagina nel browser o dal computer.':
       'Errore: '+err.message);
   }
-  $('save').disabled=false;
+  button.disabled=was;
 };
+$('save').onclick=run($('save'),false);
+$('convert').onclick=run($('convert'),true);
 </script>
 </body>
 </html>
