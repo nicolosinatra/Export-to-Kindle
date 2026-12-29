@@ -22,7 +22,9 @@ h1{font:600 26px/1.2 Georgia,serif;margin:0 0 4px}p{margin:8px 0;color:var(--mut
 input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
 input:focus-visible+label,button:focus-visible{outline:3px solid var(--fg)}
 #cover{display:block;margin:12px auto;max-width:70%;max-height:380px;border:1px solid var(--line)}
-#pdfopt{display:block;margin:8px 0}#title{color:var(--fg);font-weight:600}#msg{color:var(--fg)}[hidden]{display:none!important}
+#pdfopt{display:block;margin:8px 0}#crop{display:block;margin:12px auto;max-width:100%;max-height:60vh;border:2px solid var(--acc);touch-action:none;cursor:grab;background:#fff}
+#editor label{display:flex;gap:10px;align-items:center;margin-top:8px}#editor input,#editor select{flex:1;font:inherit}
+#title{color:var(--fg);font-weight:600}#msg{color:var(--fg)}[hidden]{display:none!important}
 li{margin:4px 0;color:var(--mut)}
 </style>
 </head>
@@ -38,6 +40,14 @@ li{margin:4px 0;color:var(--mut)}
   <p id="state"></p>
   <label id="pdfopt" hidden><input type="checkbox" id="replace"> Sostituisci la prima pagina (attivalo se è già una copertina)</label>
   <input type="file" id="img" accept="image/*"><label class="btn" for="img">2. Cambia copertina</label>
+  <button class="btn" id="edit" hidden>Zoom e ritaglio</button>
+  <div id="editor" hidden>
+    <canvas id="crop" tabindex="0" aria-label="Area di ritaglio: trascina o usa le frecce per spostare l'immagine"></canvas>
+    <label>Zoom <input type="range" id="zoom" min="0" max="1000" step="1"></label>
+    <label>Formato <select id="ratio"><option value="1.6">Kindle (1:1,6)</option><option value="1.5">Libro (2:3)</option><option value="1">Quadrato</option><option value="0">Originale</option></select></label>
+    <p>Trascina per spostare, pizzica con due dita per ingrandire.</p>
+    <button class="btn main" id="apply">Applica ritaglio</button><button class="btn" id="cancel">Annulla</button>
+  </div>
   <button class="btn" id="keep" hidden>Tieni la copertina originale</button>
   <button class="btn main" id="save">3. Salva il nuovo file</button>
   <div id="convopt" hidden><button class="btn" id="convert">Converti in EPUB (testo adattabile)</button>
@@ -343,6 +353,91 @@ async function pdfToEpub(fixed){
   }finally{task.destroy()}
 }
 
+// Ritaglio: la cornice resta ferma, l'immagine si sposta e si ingrandisce
+let ed=null;
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+function closeEditor(){ed=null;$('editor').hidden=true;$('edit').hidden=!(book&&book.image)}
+function draw(ctx,k){
+  const {im,s,x,y}=ed,W=ed.w*k,H=ed.h*k;
+  ctx.fillStyle='#fff';ctx.fillRect(0,0,W,H);
+  ctx.imageSmoothingQuality='high';
+  ctx.drawImage(im,W/2-x*s*k,H/2-y*s*k,im.naturalWidth*s*k,im.naturalHeight*s*k);
+}
+function redraw(){
+  // il centro non può uscire dall'immagine
+  ed.x=clamp(ed.x,0,ed.im.naturalWidth);ed.y=clamp(ed.y,0,ed.im.naturalHeight);
+  draw($('crop').getContext('2d'),1);
+  $('zoom').value=Math.round(1000*Math.log(ed.s/ed.min)/Math.log(ed.max/ed.min));
+}
+function frame(){
+  const im=ed.im,r=+$('ratio').value||im.naturalHeight/im.naturalWidth;
+  ed.w=600;ed.h=Math.round(600*r);$('crop').width=ed.w;$('crop').height=ed.h;
+  const fill=Math.max(ed.w/im.naturalWidth,ed.h/im.naturalHeight);
+  ed.min=Math.min(ed.w/im.naturalWidth,ed.h/im.naturalHeight);ed.max=fill*8;
+  ed.s=fill;ed.x=im.naturalWidth/2;ed.y=im.naturalHeight/2;redraw();
+}
+const zoomTo=s=>{ed.s=clamp(s,ed.min,ed.max);redraw()};
+async function cropSource(){
+  if(book.source)return book.source;
+  if(!book.pdf)return book.image;
+  // prima pagina del PDF ad alta risoluzione
+  const task=pdfjsLib.getDocument({data:book.pdf.slice()});
+  try{
+    const page=await (await task.promise).getPage(1),v=page.getViewport({scale:1600/page.getViewport({scale:1}).width});
+    const c=document.createElement('canvas');c.width=v.width;c.height=v.height;
+    await page.render({canvasContext:c.getContext('2d'),viewport:v}).promise;
+    book.fromPage=true;
+    return book.source=await new Promise(r=>c.toBlob(r,'image/jpeg',0.92));
+  }finally{task.destroy()}
+}
+$('edit').onclick=async()=>{
+  const current=book;say('Preparo l\'immagine…');
+  try{
+    const blob=await cropSource(),u=URL.createObjectURL(blob),im=new Image();
+    im.src=u;await im.decode();URL.revokeObjectURL(u);
+    if(book!==current)return;
+    ed={im};$('ratio').value='1.6';$('editor').hidden=false;$('edit').hidden=true;frame();say('');
+    $('editor').scrollIntoView({block:'nearest'});
+  }catch(e){say('Non riesco ad aprire questa immagine.')}
+};
+$('ratio').onchange=()=>ed&&frame();
+$('zoom').oninput=e=>ed&&zoomTo(ed.min*Math.pow(ed.max/ed.min,e.target.value/1000));
+$('cancel').onclick=()=>{closeEditor();say('')};
+$('apply').onclick=()=>{
+  if(!ed)return;
+  const out=clamp(Math.round(ed.w/ed.s),600,1600),k=out/ed.w,c=document.createElement('canvas');
+  c.width=out;c.height=Math.round(ed.h*k);draw(c.getContext('2d'),k);
+  c.toBlob(b=>{
+    if(!b)return say('Ritaglio non riuscito.');
+    book.image=b;book.custom=true;show(b);closeEditor();
+    $('keep').hidden=false;$('save').disabled=false;$('replace').disabled=false;
+    // ritagliando la prima pagina del PDF, il ritaglio la sostituisce
+    if(book.pdf&&book.fromPage)$('replace').checked=true;
+    $('state').textContent=`Copertina ritagliata (${c.width}×${c.height}).`;say('');
+  },'image/jpeg',0.92);
+};
+const pointers=new Map(),canvas=$('crop');
+const toCanvas=()=>canvas.width/canvas.getBoundingClientRect().width;
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);pointers.set(e.pointerId,[e.clientX,e.clientY])};
+canvas.onpointerup=canvas.onpointercancel=e=>pointers.delete(e.pointerId);
+canvas.onpointermove=e=>{
+  const old=pointers.get(e.pointerId);if(!old||!ed)return;
+  const other=[...pointers].find(([id])=>id!==e.pointerId)?.[1];
+  pointers.set(e.pointerId,[e.clientX,e.clientY]);
+  const f=toCanvas()/ed.s/(other?2:1);
+  ed.x-=(e.clientX-old[0])*f;ed.y-=(e.clientY-old[1])*f;
+  if(other){
+    const before=Math.hypot(old[0]-other[0],old[1]-other[1]),now=Math.hypot(e.clientX-other[0],e.clientY-other[1]);
+    if(before>0)return zoomTo(ed.s*now/before);
+  }
+  redraw();
+};
+canvas.addEventListener('wheel',e=>{if(ed){e.preventDefault();zoomTo(ed.s*Math.exp(-e.deltaY*0.002))}},{passive:false});
+canvas.onkeydown=e=>{
+  const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+  if(d&&ed){e.preventDefault();ed.x-=d[0]*12/ed.s;ed.y-=d[1]*12/ed.s;redraw()}
+};
+
 function show(blob){
   if(url)URL.revokeObjectURL(url);
   url=blob?URL.createObjectURL(blob):null;
@@ -440,7 +535,7 @@ async function build(){
 
 $('epub').onchange=async e=>{
   const f=e.target.files[0];if(!f)return;
-  e.target.value='';book=null;$('panel').hidden=true;say('Leggo il libro…');
+  e.target.value='';book=null;closeEditor();$('panel').hidden=true;say('Leggo il libro…');
   try{
     const isPdf=/\.pdf$/i.test(f.name)||f.type==='application/pdf';
     book=await (isPdf?openPdf(f):open(f));
@@ -450,13 +545,14 @@ $('epub').onchange=async e=>{
       book.declared?'Questa è la copertina dichiarata nel libro.':'Ho trovato un\'immagine che non è dichiarata bene come copertina: salvando la sistemo.';
     $('save').disabled=!isPdf&&!book.image;
     book.original={image:book.image,state:$('state').textContent,canSave:!$('save').disabled};
-    $('keep').hidden=true;$('replace').disabled=false;$('replace').checked=false;$('panel').hidden=false;say('');
+    $('keep').hidden=true;$('replace').disabled=false;$('replace').checked=false;
+    closeEditor();$('panel').hidden=false;say('');
   }catch(err){say('Non riesco ad aprire il file: '+err.message)}
 };
 $('img').onchange=async e=>{
   const f=e.target.files[0];if(!f||!book)return;
   e.target.value='';
-  try{const j=await toJpeg(f);book.image=j.blob;book.custom=true;$('keep').hidden=false;$('replace').disabled=false;show(j.blob);$('save').disabled=false;
+  try{const j=await toJpeg(f);book.image=j.blob;book.custom=true;book.source=f;book.fromPage=false;closeEditor();$('keep').hidden=false;$('replace').disabled=false;show(j.blob);$('save').disabled=false;
     $('state').textContent=`Nuova copertina (${j.w}×${j.h}).`+(Math.max(j.w,j.h)<1000?' È piccola: potrebbe risultare sfocata.':'');say('');
   }catch(err){say(err.message)}
 };
@@ -479,7 +575,7 @@ const run=(button,convert,fixed)=>async()=>{
   button.disabled=was;
 };
 $('keep').onclick=()=>{
-  book.image=book.original.image;book.custom=false;show(book.image);
+  book.image=book.original.image;book.custom=false;book.source=null;book.fromPage=false;closeEditor();show(book.image);
   $('state').textContent=book.original.state;$('save').disabled=!book.original.canSave;
   $('keep').hidden=true;$('replace').checked=false;say('');
 };
